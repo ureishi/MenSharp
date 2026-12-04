@@ -15,6 +15,7 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using System.Linq;
 using System.Text;
 using UnityEditor;
 using UnityEngine;
@@ -171,7 +172,9 @@ public static class MenSharpCompiler
             current[folder] = new HashSet<string>();
         }
         current[ProgramsFolder] = current.TryGetValue(ProgramsFolder, out var own) ? own : new HashSet<string>();
-        foreach (string uasmPath in produced)
+        // Consumer heaps contain the holder prefab, whose program must exist first.
+        foreach (string uasmPath in produced.OrderByDescending(path =>
+                     Path.GetFileNameWithoutExtension(path) == MenSharpProxy.StaticsHolderName))
         {
             // assets are named by the *full* class path ("Demo.Door.asset"):
             // two behaviours may share a short name across namespaces, and a

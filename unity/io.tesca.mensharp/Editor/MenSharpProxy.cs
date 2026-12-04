@@ -203,16 +203,53 @@ public static class MenSharpProxy
 
     // ---------------------------------------------------------------- statics
 
-    /// The scene object carrying the array every behaviour's static fields
-    /// live in — see the compiler's shared statics. Udon gives each
-    /// UdonBehaviour a heap of its own, so a static field would otherwise be
-    /// one per instance; instead every program of a compilation shares one
-    /// array, kept by a program of no code (`MenSharp.Statics`) on this
-    /// object, one per scene, made here on demand. Each backing UdonBehaviour
-    /// is told where it is through `__mensharp_statics`; a behaviour
-    /// instantiated at run time from a prefab finds the object by its name.
     public const string StaticsHolderName = "MenSharp.Statics";
+    internal const string StaticsPrefabVariable = "__mensharp_statics_prefab";
+    internal const string StaticsPrefabPath = ProgramsFolder + "/" + StaticsHolderName + ".prefab";
     private const string StaticsReferenceVariable = "__mensharp_statics";
+
+    internal static GameObject GetStaticsPrefab()
+    {
+        var program = AssetDatabase.LoadAssetAtPath<MenSharpProgramAsset>(
+            ProgramsFolder + "/" + StaticsHolderName + ".asset");
+        if (program == null || program.SerializedProgramAsset == null)
+        {
+            throw new InvalidOperationException("Compile the MenSharp.Statics program before its consumers.");
+        }
+        var prefab = AssetDatabase.LoadAssetAtPath<GameObject>(StaticsPrefabPath);
+        if (prefab != null)
+        {
+            var holder = prefab.GetComponent<UdonBehaviour>();
+            if (holder == null || holder.programSource != program)
+            {
+                throw new InvalidOperationException("Unexpected holder prefab at " + StaticsPrefabPath);
+            }
+            ApplySerializedProgram(holder, program);
+            PinHolderToNoSync(holder, false);
+            if (EditorUtility.IsDirty(holder))
+            {
+                PrefabUtility.SavePrefabAsset(prefab);
+            }
+            return prefab;
+        }
+
+        var preview = UnityEditor.SceneManagement.EditorSceneManager.NewPreviewScene();
+        try
+        {
+            var root = new GameObject(StaticsHolderName);
+            SceneManager.MoveGameObjectToScene(root, preview);
+            var holder = root.AddComponent<UdonBehaviour>();
+            holder.programSource = program;
+            ApplySerializedProgram(holder, program);
+            PinHolderToNoSync(holder, false);
+            return PrefabUtility.SaveAsPrefabAsset(root, StaticsPrefabPath)
+                ?? throw new InvalidOperationException("Could not save " + StaticsPrefabPath);
+        }
+        finally
+        {
+            UnityEditor.SceneManagement.EditorSceneManager.ClosePreviewScene(preview);
+        }
+    }
 
     /// The holder's UdonBehaviour is not a backing behaviour: it has no proxy,
     /// and the sweep must not clear it away as an orphan.
@@ -223,13 +260,50 @@ public static class MenSharpProxy
             && program.name == StaticsHolderName;
     }
 
+    // Old scenes can already contain the automatically generated root. Retire
+    // that empty holder in the play/build copy. Leave authored objects intact.
+    internal static void RemoveLegacyStaticsHolder(Scene scene)
+    {
+        GameObject[] roots = scene.GetRootGameObjects();
+        var legacy = Array.FindAll(roots, root => root.name == StaticsHolderName
+            && root.transform.childCount == 0 && root.GetComponents<Component>().Length == 2
+            && IsStaticsHolder(root.GetComponent<UdonBehaviour>()));
+        if (legacy.Length == 0)
+        {
+            return;
+        }
+        foreach (GameObject root in roots)
+        {
+            foreach (var udon in root.GetComponentsInChildren<UdonBehaviour>(true))
+            {
+                if (!(udon.programSource is MenSharpProgramAsset program))
+                {
+                    continue;
+                }
+                var symbols = program.DeclaredSymbols();
+                if (symbols != null && symbols.HasAddressForSymbol(StaticsReferenceVariable)
+                    && !symbols.HasAddressForSymbol(StaticsPrefabVariable))
+                {
+                    return;
+                }
+            }
+        }
+        foreach (GameObject root in legacy)
+        {
+            UnityEngine.Object.DestroyImmediate(root);
+        }
+    }
+
     private static void WireStatics(
         List<(MenSharpBehaviour proxy, UdonBehaviour udon)> pairs, bool undoable)
     {
         var holders = new Dictionary<Scene, UdonBehaviour>();
         foreach ((MenSharpBehaviour _, UdonBehaviour udon) in pairs)
         {
-            if (udon == null)
+            // Only programs emitted by an older compiler need a scene reference.
+            var symbols = (udon?.programSource as MenSharpProgramAsset)?.DeclaredSymbols();
+            if (symbols == null || !symbols.HasAddressForSymbol(StaticsReferenceVariable)
+                || symbols.HasAddressForSymbol(StaticsPrefabVariable))
             {
                 continue;
             }
@@ -1442,8 +1516,7 @@ public static class MenSharpProxy
 
         foreach (string stale in new List<string>(table.VariableSymbols))
         {
-            // the statics reference is wired after the transfer (WireStatics)
-            if (!transferred.Contains(stale) && stale != StaticsReferenceVariable)
+            if (!transferred.Contains(stale))
             {
                 table.RemoveVariable(stale);
             }
@@ -1479,6 +1552,7 @@ public class MenSharpSceneProcessor : IProcessSceneWithReport
         // the same target set the editor sweep uses, orphans included: a
         // leftover on a GameObject with no proxy would otherwise sail straight
         // into play mode and run
+        MenSharpProxy.RemoveLegacyStaticsHolder(scene);
         MenSharpProxy.SyncThenTransfer(MenSharpProxy.PairingTargets(scene), undoable: false);
 
         // a build ships no proxy at all. Play mode keeps them, disabled — no

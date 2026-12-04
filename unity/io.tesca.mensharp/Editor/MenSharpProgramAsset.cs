@@ -156,6 +156,11 @@ public class MenSharpProgramAsset : UdonAssemblyProgramAsset
         AssembleMilliseconds += watch.ElapsedMilliseconds;
         watch.Restart();
         ApplyMenSharpMeta();
+        if (program != null && program.SymbolTable.HasAddressForSymbol(MenSharpProxy.StaticsPrefabVariable))
+        {
+            uint address = program.SymbolTable.GetAddressFromSymbol(MenSharpProxy.StaticsPrefabVariable);
+            program.Heap.SetHeapVariable(address, MenSharpProxy.GetStaticsPrefab(), typeof(GameObject));
+        }
         MetaMilliseconds += watch.ElapsedMilliseconds;
         // the base RefreshProgram stores `program` (with the network-calling
         // metadata) right after this returns; nothing to store here

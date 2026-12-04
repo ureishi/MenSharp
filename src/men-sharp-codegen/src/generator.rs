@@ -2301,8 +2301,8 @@ impl<'a, 'ast> Generator<'a, 'ast> {
     // `i + 1` is the `i`th static field in a layout every program computes
     // the same way (the fields sorted by name), element 0 the layout's id.
     // The array lives in the *holder*, a program with one exported variable
-    // (`generate_statics_holder`) that the Unity package puts on a scene
-    // object and names in each program's `__mensharp_statics`. A program's
+    // (`generate_statics_holder`) carried by a prefab. The first program
+    // to need it instantiates the holder; later programs find the clone. A program's
     // first event fetches the array from there, or — when it is the first
     // to ask — makes it, publishes it, and runs the fields' initializers and
     // the static constructors; every other program finds it made. A field
@@ -2804,6 +2804,15 @@ impl<'a, 'ast> Generator<'a, 'ast> {
             export: true,
             sync: None,
         });
+        // The Unity importer bakes the prefab asset into the program heap.
+        // This also works for clients that are themselves instantiated from prefabs.
+        let prefab = self.program.add_data(DataSymbol {
+            name: "__mensharp_statics_prefab".into(),
+            udon_type: "UnityEngineGameObject".into(),
+            init: HeapInit::Null,
+            export: false,
+            sync: None,
+        });
         let array = self.shared_statics_slot();
         let owner = self.program.add_data(DataSymbol {
             name: "__statics_owner".into(),
@@ -2824,14 +2833,21 @@ impl<'a, 'ast> Generator<'a, 'ast> {
         let publish = self.fresh_label("statics_publish");
         let done = self.fresh_label("statics_done");
 
-        // the holder the editor named — or, for a behaviour instantiated at
-        // run time from a prefab, which no scene object can be named in,
-        // the scene object found by its name
+        // With a prefab, always resolve the live instance. A null override
+        // left behind by an old scene can resolve to the consumer itself
+        // when Udon loads a public UdonBehaviour variable.
+        let lookup = self.fresh_label("statics_lookup");
+        let null = self.is_null(&ctx, prefab, span.clone());
+        self.program.code.push(Op::Push(null));
+        self.program
+            .code
+            .push(Op::JumpIfFalse(Target::Label(lookup)));
         let null = self.is_null(&ctx, holder, span.clone());
         self.program.code.push(Op::Push(null));
         self.program
             .code
             .push(Op::JumpIfFalse(Target::Label(have_holder)));
+        self.program.code.push(Op::Label(lookup));
         let name = self.string_constant(STATICS_HOLDER_OBJECT);
         let object = self.temp("UnityEngineGameObject");
         self.call_extern(
@@ -2845,7 +2861,26 @@ impl<'a, 'ast> Generator<'a, 'ast> {
         self.program
             .code
             .push(Op::JumpIfFalse(Target::Label(found_object)));
+        let make_holder = self.fresh_label("statics_instantiate");
+        let null = self.is_null(&ctx, prefab, span.clone());
+        self.program.code.push(Op::Push(null));
+        self.program
+            .code
+            .push(Op::JumpIfFalse(Target::Label(make_holder)));
         self.program.code.push(Op::Jump(Target::Label(allocate)));
+        self.program.code.push(Op::Label(make_holder));
+        self.call_extern(
+            &ctx,
+            "VRCInstantiate.__Instantiate__UnityEngineGameObject__UnityEngineGameObject",
+            &[prefab, object],
+            span.clone(),
+        );
+        self.call_extern(
+            &ctx,
+            "UnityEngineGameObject.__set_name__SystemString__SystemVoid",
+            &[object, name],
+            span.clone(),
+        );
         self.program.code.push(Op::Label(found_object));
         let behaviour_type = self.constant(
             "SystemType",
@@ -5751,20 +5786,18 @@ struct SharedStatics {
 }
 
 /// The class path the holder program is emitted under, and the name of the
-/// scene object the Unity package puts it on.
+/// live object instantiated from the holder prefab.
 pub const STATICS_HOLDER_PATH: &str = "MenSharp.Statics";
 const STATICS_HOLDER_OBJECT: &str = STATICS_HOLDER_PATH;
 /// The holder's one variable: the shared array, made by the first program
 /// to ask for it.
 pub const STATICS_HOLDER_VARIABLE: &str = "__statics";
-/// Every program's reference to the holder, set by the Unity package when it
-/// pairs the scene's behaviours.
+/// Optional explicitly wired holder for a host without a prefab.
 pub const STATICS_REFERENCE_VARIABLE: &str = "__mensharp_statics";
 
 /// The holder: a program of no code and one exported variable, the array
-/// every behaviour's static fields live in. The Unity package puts it on a
-/// scene object named [`STATICS_HOLDER_PATH`] and names that object in each
-/// behaviour's [`STATICS_REFERENCE_VARIABLE`]; see the shared-statics note.
+/// every behaviour's static fields live in. Unity bakes a reference to its
+/// prefab into consumer programs; the first consumer creates the live object.
 pub fn generate_statics_holder() -> CodegenOutput {
     let mut program = Program::default();
     let id = components::program_id_of(STATICS_HOLDER_PATH);
