@@ -118,8 +118,7 @@ pub fn generate(
         shared: None,
         static_storage_cache: HashMap::default(),
         shared_slot: None,
-        shared_owner: None,
-        uses_generic_statics: false,
+        pending_static_init: HashMap::default(),
         shared_reported: HashSet::default(),
         layouts: HashMap::default(),
         type_order: Vec::new(),
@@ -184,6 +183,10 @@ struct FunctionKey {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum Role {
+    /// Bind this behaviour to the scene's shared storage.
+    BindStatics,
+    /// Initialize one source type's shared fields and static constructor.
+    InitSharedType,
     Method,
     Getter,
     Setter,
@@ -511,15 +514,9 @@ struct Generator<'a, 'ast> {
     static_storage_cache: HashMap<SymbolId, StaticStorage>,
     /// `__statics`: this program's reference to the shared array.
     shared_slot: Option<DataId>,
-    /// `__statics_owner`: whether this program made the array, and so runs
-    /// the shared fields' initializers; set while the static initializer is
-    /// being emitted.
-    shared_owner: Option<DataId>,
-    /// Whether any body reached a static field of a *generic* class. Those
-    /// live in the shared array's registry (keyed by closed type), which the
-    /// prologue only sets up when something uses it — set as bodies lower,
-    /// read when the prologue is emitted (after every body).
-    uses_generic_statics: bool,
+    /// Per-behaviour fast paths. The shared array separately records which
+    /// types have already been initialized by *any* behaviour.
+    pending_static_init: HashMap<FunctionKey, DataId>,
     /// Static fields whose storage was reported (a delegate, a synced one).
     shared_reported: HashSet<SymbolId>,
     layouts: HashMap<Type, Layout>,
@@ -787,6 +784,13 @@ struct ByRefWriteBack {
 #[derive(Clone)]
 enum Place {
     Slot(DataId, Type),
+    /// No receiver or index expressions to evaluate. Bind at the actual load,
+    /// store, or taking of the address (after the RHS of a simple assignment).
+    SharedStatic {
+        field: SymbolId,
+        declaring: Option<Type>,
+        ty: Type,
+    },
     /// `gameObject`/`transform`: a slot Udon fills in with what the behaviour
     /// is attached to. Reads like a slot; assignment is rejected, matching the
     /// read-only properties `UnityEngine.Component` declares.
@@ -937,6 +941,8 @@ impl<'a, 'ast> Generator<'a, 'ast> {
         // behaviour, instance fields (and auto-properties) become the
         // program's exported public variables — the behaviour has exactly
         // one instance, so its fields are the program's
+        // Readonly storage depends on whether its type has a static constructor.
+        self.schedule_static_constructors();
         self.collect_statics(entry, true);
         if self.entry_class.is_some() {
             self.collect_entry_instance_fields(entry);
@@ -1109,9 +1115,6 @@ impl<'a, 'ast> Generator<'a, 'ast> {
             return;
         }
 
-        // static constructors: recorded here, scheduled as their classes
-        // are reached while the bodies below compile (`note_class_reached`)
-        self.schedule_static_constructors();
         // where every uncaught exception ends: compiled with everything
         // else, since it dispatches `ToString` and `Message`
         let unhandled = self.unhandled_key();
@@ -1658,18 +1661,6 @@ impl<'a, 'ast> Generator<'a, 'ast> {
         let true_constant = self.constant("SystemBoolean", "true", HeapInit::Boolean(true));
         self.copy(true_constant, initialized);
 
-        // the array of shared statics: found, or made — and then the maker
-        // runs their initializers, below, which every other program skips. A
-        // program with no plain shared statics still needs the array when it
-        // reached a generic class's static (the registry rides in the array).
-        if self.entry_class.is_some()
-            && (!self.shared_statics().fields.is_empty()
-                || self.uses_generic_statics
-                || !self.static_constructors.is_empty())
-        {
-            self.emit_shared_statics_prologue();
-        }
-
         // type initialization, class by class (§15.12): a class's static
         // field initializers in textual order, then its static constructor
         // — each class after the classes its initializers and constructor
@@ -1706,7 +1697,7 @@ impl<'a, 'ast> Generator<'a, 'ast> {
                 // a field met during its own class's unit, or one with no
                 // class to speak of: on its own, after everything so far
                 if self.static_init_emitted.insert(field) {
-                    self.emit_static_field_initializer(field, file);
+                    self.emit_static_field_initializer(field, file, None);
                 }
                 progressed = true;
             }
@@ -1759,7 +1750,7 @@ impl<'a, 'ast> Generator<'a, 'ast> {
             fields.sort_by_key(|(_, _, start)| *start);
             for (field, file, _) in fields {
                 if self.static_init_emitted.insert(field) {
-                    self.emit_static_field_initializer(field, file);
+                    self.emit_static_field_initializer(field, file, None);
                 }
             }
             self.field_units_in_progress.retain(|other| *other != class);
@@ -1783,8 +1774,7 @@ impl<'a, 'ast> Generator<'a, 'ast> {
 
     /// Slots for the static fields of a (non-generic) class whose
     /// initializers run as code, so that `emit_type_unit` sees the class's
-    /// complete field list. Shared statics were registered by the prologue;
-    /// a generic class's statics live in the registry, not in slots.
+    /// complete field list. Shared fields have a separate initializer.
     fn materialize_static_fields(&mut self, class: SymbolId) {
         if !self.type_parameter_chain(class).is_empty() {
             return;
@@ -1841,7 +1831,6 @@ impl<'a, 'ast> Generator<'a, 'ast> {
     fn emit_static_constructor_call(&mut self, key: &FunctionKey, init_return: DataId) {
         self.drain_queue_aside();
         let (file, span) = self.declaration_site(key.symbol);
-        let owner = self.declarations.table.symbol(key.symbol).parent;
         let mut ctx = Ctx {
             key: key.clone(),
             file,
@@ -1857,28 +1846,7 @@ impl<'a, 'ast> Generator<'a, 'ast> {
             async_state: None,
             iterator_state: None,
         };
-        let guard = match owner {
-            Some(owner) if self.shared_owner.is_some() && !self.is_corlib_file(file) => {
-                if key.bindings.is_empty() {
-                    Some(self.begin_constructor_guard(&ctx, owner, span.clone()))
-                } else {
-                    let closed = self.closed_type_of_key(owner, key);
-                    let registry_key = format!(
-                        "{}#cctor",
-                        closed
-                            .as_ref()
-                            .map(|ty| self.display_type(ty))
-                            .unwrap_or_default()
-                    );
-                    Some(self.begin_registry_guard(&ctx, &registry_key, span.clone()))
-                }
-            }
-            _ => None,
-        };
         self.call_function(&mut ctx, key, None, &[], &[], span);
-        if let Some(skip) = guard {
-            self.end_owner_guard(skip);
-        }
         self.drain_queue_aside();
     }
 
@@ -1990,6 +1958,11 @@ impl<'a, 'ast> Generator<'a, 'ast> {
         let Some(declared) = self.static_constructor_of.get(&owner) else {
             return;
         };
+        if self.entry_class.is_some()
+            && !self.is_corlib_file(self.declaration_site(declared.symbol).0)
+        {
+            return; // the actual use site runs the shared type initializer
+        }
         let key = FunctionKey {
             symbol: declared.symbol,
             role: Role::Constructor,
@@ -2007,10 +1980,6 @@ impl<'a, 'ast> Generator<'a, 'ast> {
         }
         if self.static_constructors.contains(&key) {
             return;
-        }
-        if !key.bindings.is_empty() {
-            // the closed type's flag rides in the registry
-            self.uses_generic_statics = true;
         }
         self.static_constructors.push(key.clone());
         self.ensure_function(&key);
@@ -2152,7 +2121,7 @@ impl<'a, 'ast> Generator<'a, 'ast> {
     /// when the flag for that class in the shared array is set, set on the
     /// way in — so across every behaviour of the scene the constructor
     /// runs once, by whichever of them reaches the class first, as C# runs
-    /// it once per program. `end_owner_guard` closes it.
+    /// it once per program. The returned label skips the initializer.
     fn begin_constructor_guard(
         &mut self,
         ctx: &Ctx<'ast>,
@@ -2173,7 +2142,12 @@ impl<'a, 'ast> Generator<'a, 'ast> {
         skip
     }
 
-    fn emit_static_field_initializer(&mut self, field: SymbolId, file: FileId) {
+    fn emit_static_field_initializer(
+        &mut self,
+        field: SymbolId,
+        file: FileId,
+        caller: Option<&Ctx<'ast>>,
+    ) {
         let symbol = self.declarations.table.symbol(field);
         let Some(site) = symbol.declarations.first() else {
             return;
@@ -2184,8 +2158,11 @@ impl<'a, 'ast> Generator<'a, 'ast> {
         let Some(written) = &declarator.initializer else {
             return;
         };
+        let bindings = caller
+            .map(|ctx| ctx.key.bindings.clone())
+            .unwrap_or_default();
         let ty = match self.signatures.members.get(&field) {
-            Some(MemberSignature::Field(ty)) => ty.clone(),
+            Some(MemberSignature::Field(ty)) => self.substitute(ty, &bindings),
             _ => Type::Error,
         };
         let span = declarator.span.clone();
@@ -2200,7 +2177,7 @@ impl<'a, 'ast> Generator<'a, 'ast> {
             key: FunctionKey {
                 symbol: field,
                 role: Role::Method,
-                bindings: Vec::new(),
+                bindings,
             },
             file,
             locals: vec![HashMap::default()],
@@ -2210,12 +2187,14 @@ impl<'a, 'ast> Generator<'a, 'ast> {
             value_locals: Vec::new(),
             loop_stack: Vec::new(),
             result: None,
-            return_slot: DataId(0), // unused
+            return_slot: caller.map_or_else(
+                || self.static_init_return.unwrap_or(DataId(0)),
+                |ctx| ctx.return_slot,
+            ),
             caught: Vec::new(),
             async_state: None,
             iterator_state: None,
         };
-        // a shared field is initialized by the program that made the array
         // an instance field of an external type whose initializer Udon cannot
         // run (`new VRCUrl("...")`: no constructor extern) is filled by the
         // Unity importer instead, which constructs the proxy — real C#, where
@@ -2232,9 +2211,27 @@ impl<'a, 'ast> Generator<'a, 'ast> {
         let checkpoint =
             bakeable.then_some((self.errors.len(), self.program.code.len(), self.queue.len()));
 
-        let guard = shared.then(|| self.begin_owner_guard());
-        let place = if shared {
-            self.static_place(&ctx, field, false, ty.clone(), span.clone())
+        if let Some(caller) = caller {
+            // The expression is bound in the field's context. Its calls run
+            // inside the type initializer, including cycles through a helper.
+            self.call_edges
+                .entry(caller.key.clone())
+                .or_default()
+                .insert(ctx.key.clone());
+        }
+        let place = if shared && !ctx.key.bindings.is_empty() {
+            Place::SharedStatic {
+                field,
+                declaring: None,
+                ty: ty.clone(),
+            }
+        } else if shared {
+            let position = self.shared_statics().index_of[&field];
+            Place::Field {
+                object: self.shared_statics_slot(),
+                index: self.int_constant(position as i32),
+                ty: ty.clone(),
+            }
         } else {
             Place::Slot(self.statics[&field], ty.clone())
         };
@@ -2250,9 +2247,6 @@ impl<'a, 'ast> Generator<'a, 'ast> {
         };
         if let Some(value) = value {
             self.write_place(&mut ctx, place, value, span);
-        }
-        if let Some(skip) = guard {
-            self.end_owner_guard(skip);
         }
         if let Some((_, _, queued)) = checkpoint
             && self.queue.len() > queued
@@ -2302,16 +2296,14 @@ impl<'a, 'ast> Generator<'a, 'ast> {
     // the same way (the fields sorted by name), element 0 the layout's id.
     // The array lives in the *holder*, a program with one exported variable
     // (`generate_statics_holder`) carried by a prefab. The first program
-    // to need it instantiates the holder; later programs find the clone. A program's
-    // first event fetches the array from there, or — when it is the first
-    // to ask — makes it, publishes it, and runs the fields' initializers and
-    // the static constructors; every other program finds it made. A field
-    // access is then an element read or write, what a class field costs.
+    // to access a shared field finds or instantiates the holder and publishes
+    // the array with default values. Each type then initializes its fields
+    // and runs its static constructor on first use across all behaviours.
     //
     // Without a holder (no scene object, the emulator) a program makes an
     // array of its own and the statics are its own: the single-program
     // semantics of before. What stays a slot of the program's own: `const`
-    // and immutable `static readonly` fields (no one can tell), the
+    // and immutable literal `static readonly` fields without a constructor, the
     // corlib's statics (the scheduler's queues are per program by design),
     // and every static of a plain-class compilation, which is one program.
 
@@ -2353,7 +2345,20 @@ impl<'a, 'ast> Generator<'a, 'ast> {
             _ => return StaticStorage::Local,
         };
         if has(Modifier::Readonly) && self.is_immutable_value(&ty) {
-            return StaticStorage::Local;
+            let owner = symbol.parent.expect("field owner");
+            let has_constructor = self.static_constructor_of.contains_key(&owner);
+            if !has_constructor && let SyntaxRef::Field { declarator, .. } = &site.syntax {
+                let literal = match &declarator.initializer {
+                    None => true,
+                    Some(InitializerValue::Expression(expr)) => {
+                        literal_heap_init(expr, &self.heap_type(&ty)).is_some()
+                    }
+                    _ => false,
+                };
+                if literal {
+                    return StaticStorage::Local;
+                }
+            }
         }
         if self.sync_mode_of(field).is_some() {
             return StaticStorage::Synced;
@@ -2421,11 +2426,9 @@ impl<'a, 'ast> Generator<'a, 'ast> {
             fields.sort_by(|a, b| a.0.cmp(&b.0));
             // FNV-1a over the layout: a program compiled against another
             // layout must not read this array as its own. The leading token is
-            // the array's shape version — bumped when the two registry slots
-            // were added, so an array from before them is never mistaken for
-            // one that has them.
+            // the array's shape version, including its initialization protocol.
             let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-            for byte in b"v3\n" {
+            for byte in b"v4\n" {
                 hash ^= u64::from(*byte);
                 hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
             }
@@ -2448,7 +2451,21 @@ impl<'a, 'ast> Generator<'a, 'ast> {
             // every program of the compilation sees alike, named in the hash
             let mut constructor_flags = HashMap::default();
             let first_flag = fields.len() + 3;
-            for (position, owner) in self.static_constructor_order.clone().iter().enumerate() {
+            let mut owners = self.static_constructor_order.clone();
+            let mut initialized_types: HashSet<_> =
+                self.static_constructor_of.keys().copied().collect();
+            for (_, field) in &fields {
+                let symbol = self.declarations.table.symbol(*field);
+                if let Some(owner) = symbol.parent
+                    && symbol.declarations.first().is_some_and(|site|
+                        matches!(&site.syntax, SyntaxRef::Field { declarator, .. } if declarator.initializer.is_some()))
+                {
+                    if initialized_types.insert(owner) && self.type_parameter_chain(owner).is_empty() {
+                        owners.push(owner);
+                    }
+                }
+            }
+            for (position, owner) in owners.iter().enumerate() {
                 constructor_flags.insert(*owner, first_flag + position);
                 for byte in format!("cctor:{}\n", self.display_path(*owner)).bytes() {
                     hash ^= u64::from(byte);
@@ -2460,6 +2477,7 @@ impl<'a, 'ast> Generator<'a, 'ast> {
                 fields: fields.into_iter().map(|(_, field)| field).collect(),
                 index_of,
                 constructor_flags,
+                initialized_types,
                 size,
                 id: format!("mensharp-statics:{hash:016x}"),
             });
@@ -2483,11 +2501,96 @@ impl<'a, 'ast> Generator<'a, 'ast> {
         slot
     }
 
+    /// Only the cold path calls the initializer. Mark it before the call:
+    /// an initializer may read its own type, or call back from another behaviour.
+    fn call_static_init_once(&mut self, ctx: &mut Ctx<'ast>, key: FunctionKey, span: Range<usize>) {
+        self.ensure_function(&key);
+        let pending = *self
+            .pending_static_init
+            .entry(key.clone())
+            .or_insert_with(|| {
+                self.program.add_data(DataSymbol {
+                    name: format!("__pending_{}", self.functions[&key].name),
+                    udon_type: "SystemBoolean".into(),
+                    init: HeapInit::Boolean(true),
+                    export: false,
+                    sync: None,
+                })
+            });
+        let done = self.fresh_label("statics_ready");
+        self.program.code.push(Op::Push(pending));
+        self.program.code.push(Op::JumpIfFalse(Target::Label(done)));
+        let no = self.constant("SystemBoolean", "false", HeapInit::Boolean(false));
+        self.copy(no, pending);
+        self.call_function(ctx, &key, None, &[], &[], span);
+        self.program.code.push(Op::Label(done));
+    }
+
+    fn bind_shared_statics(&mut self, ctx: &mut Ctx<'ast>, span: Range<usize>) {
+        let key = FunctionKey {
+            symbol: self.entry.expect("shared statics require a behaviour"),
+            role: Role::BindStatics,
+            bindings: Vec::new(),
+        };
+        self.call_static_init_once(ctx, key, span);
+    }
+
+    fn ensure_shared_access(
+        &mut self,
+        ctx: &mut Ctx<'ast>,
+        owner: SymbolId,
+        bindings: Vec<(SymbolId, Type)>,
+        span: Range<usize>,
+    ) {
+        if self.shared_statics().initialized_types.contains(&owner) {
+            let key = FunctionKey {
+                symbol: owner,
+                role: Role::InitSharedType,
+                bindings,
+            };
+            self.call_static_init_once(ctx, key, span);
+        } else {
+            self.bind_shared_statics(ctx, span);
+        }
+    }
+
+    /// Executed at the first actual use of this type on the client. Publish the
+    /// once flag first, then evaluate fields in declaration order, then the cctor.
+    fn emit_shared_type_init(&mut self, ctx: &mut Ctx<'ast>) {
+        let owner = ctx.key.symbol;
+        let span = self.declaration_site(owner).1;
+        self.bind_shared_statics(ctx, span.clone());
+        let skip = if ctx.key.bindings.is_empty() {
+            self.begin_constructor_guard(ctx, owner, span.clone())
+        } else {
+            let ty = self
+                .closed_type_of_key(owner, &ctx.key)
+                .expect("closed static type");
+            let key = format!("{}#cctor", self.display_type(&ty));
+            self.begin_registry_guard(ctx, &key, span.clone())
+        };
+        let members = self.declarations.table.symbol(owner).members.clone();
+        for field in members {
+            if self.static_storage(field) == StaticStorage::Shared {
+                let (file, _) = self.declaration_site(field);
+                self.emit_static_field_initializer(field, file, Some(ctx));
+            }
+        }
+        if let Some(constructor) = self.static_constructor_of.get(&owner) {
+            let key = FunctionKey {
+                bindings: ctx.key.bindings.clone(),
+                ..constructor.clone()
+            };
+            self.call_function(ctx, &key, None, &[], &[], span);
+        }
+        self.program.code.push(Op::Label(skip));
+    }
+
     /// The place a static (or a behaviour's own instance) field is read and
     /// written at: its element of the shared array, or its slot.
     pub(super) fn static_place(
         &mut self,
-        ctx: &Ctx<'ast>,
+        ctx: &mut Ctx<'ast>,
         field: SymbolId,
         export: bool,
         ty: Type,
@@ -2497,19 +2600,11 @@ impl<'a, 'ast> Generator<'a, 'ast> {
         let owner = self.declarations.table.symbol(field).parent;
         self.note_class_reached(owner);
         match self.static_storage(field) {
-            StaticStorage::Shared => {
-                // met while the static initializer is being emitted (by
-                // another field's initializer): initialized right here,
-                // ahead of the read being lowered — C#'s "initialized before
-                // first use", as `ensure_static` does for a slot
-                if let Some(class) = self.declarations.table.symbol(field).parent {
-                    self.ensure_type_initialized(class, Vec::new());
-                }
-                let position = self.shared_statics().index_of[&field];
-                let object = self.shared_statics_slot();
-                let index = self.int_constant(position as i32);
-                Place::Field { object, index, ty }
-            }
+            StaticStorage::Shared => Place::SharedStatic {
+                field,
+                declaring: None,
+                ty,
+            },
             storage => {
                 if storage != StaticStorage::Local && self.shared_reported.insert(field) {
                     let name = self.display_path(field);
@@ -2522,6 +2617,40 @@ impl<'a, 'ast> Generator<'a, 'ast> {
                 }
                 Place::Slot(self.ensure_static(field, export), ty)
             }
+        }
+    }
+
+    fn bind_static_place(
+        &mut self,
+        ctx: &mut Ctx<'ast>,
+        place: Place,
+        span: Range<usize>,
+    ) -> Place {
+        let Place::SharedStatic {
+            field,
+            declaring,
+            ty,
+        } = place
+        else {
+            return place;
+        };
+        let owner = self
+            .declarations
+            .table
+            .symbol(field)
+            .parent
+            .expect("static field owner");
+        if let Some(declaring) = declaring.or_else(|| self.closed_type_of_key(owner, &ctx.key))
+            && let Some(key) = self.generic_static_key(&declaring, field)
+        {
+            return self.generic_static_place(ctx, field, &declaring, &key, ty, span);
+        }
+        self.ensure_shared_access(ctx, owner, Vec::new(), span);
+        let position = self.shared_statics().index_of[&field];
+        Place::Field {
+            object: self.shared_statics_slot(),
+            index: self.int_constant(position as i32),
+            ty,
         }
     }
 
@@ -2544,13 +2673,13 @@ impl<'a, 'ast> Generator<'a, 'ast> {
 
     /// The place a generic class's static field is read and written at: its
     /// entry in the shared array's registry, found by the closed type's key or
-    /// appended the first time any program asks — with the field's initializer
-    /// value (a constant literal) or its default. The registry is two parallel
+    /// appended with its default before the type initializer writes it.
+    /// The registry is two parallel
     /// arrays — keys and values — kept in the two slots the layout reserves
     /// past the plain shared statics.
     fn generic_static_place(
         &mut self,
-        ctx: &Ctx<'ast>,
+        ctx: &mut Ctx<'ast>,
         field: SymbolId,
         declaring: &Type,
         key: &str,
@@ -2574,22 +2703,16 @@ impl<'a, 'ast> Generator<'a, 'ast> {
         self.note_type_reached(declaring);
         let class_bindings: Vec<(SymbolId, Type)> = match (class, declaring) {
             (Some(class), Type::Named { arguments, .. }) => self
-                .declarations
-                .table
-                .symbol(class)
-                .type_parameters
-                .iter()
-                .copied()
+                .type_parameter_chain(class)
+                .into_iter()
                 .zip(arguments.iter().cloned())
                 .collect(),
             _ => Vec::new(),
         };
         let ty = self.substitute(&ty, &class_bindings);
 
-        // the initializer, if any. Only a constant literal is supported: a
-        // computed one (`= new List<T>()`, a call) would have to run once per
-        // closed type with a real call frame, which the inline append has not.
-        // A literal bakes to a heap value with no code, so it is safe here.
+        // Keep the existing diagnostic for unsupported generic initializers.
+        // Immutable readonly fields previously allowed computed values.
         let written = self
             .declarations
             .table
@@ -2597,7 +2720,15 @@ impl<'a, 'ast> Generator<'a, 'ast> {
             .declarations
             .first()
             .and_then(|site| match site.syntax {
-                SyntaxRef::Field { declarator, .. } => declarator.initializer.as_ref(),
+                SyntaxRef::Field { field, declarator }
+                    if !(field
+                        .modifiers
+                        .iter()
+                        .any(|m| m.value == Modifier::Readonly)
+                        && self.is_immutable_value(&ty)) =>
+                {
+                    declarator.initializer.as_ref()
+                }
                 _ => None,
             });
         let udon = self.heap_type(&ty);
@@ -2616,7 +2747,12 @@ impl<'a, 'ast> Generator<'a, 'ast> {
             return Place::Error;
         }
 
-        self.uses_generic_statics = true;
+        self.ensure_shared_access(
+            ctx,
+            class.expect("generic static owner"),
+            class_bindings,
+            span.clone(),
+        );
         let array = self.shared_statics_slot();
         let plain = self.shared_statics().fields.len();
         let keys_index = self.int_constant(plain as i32 + 1);
@@ -2670,21 +2806,7 @@ impl<'a, 'ast> Generator<'a, 'ast> {
             span.clone(),
         );
         let new_keys = self.grow_object_array(ctx, keys, length, grown, key_constant, span.clone());
-        // the field's initial value: its constant-literal initializer, baked to
-        // a heap slot with no code (safe to place directly), or its default
-        let tail = match literal_init {
-            Some(init) => {
-                let serial = self.program.data.len();
-                self.program.add_data(DataSymbol {
-                    name: format!("__gstatic_init_{serial}"),
-                    udon_type: udon.clone(),
-                    init,
-                    export: false,
-                    sync: None,
-                })
-            }
-            None => self.default_value(&ty),
-        };
+        let tail = self.default_value(&ty);
         let new_values = self.grow_object_array(ctx, values, length, grown, tail, span.clone());
         self.set_element(ctx, array, keys_index, new_keys, span.clone());
         self.set_element(ctx, array, values_index, new_values, span.clone());
@@ -2750,53 +2872,14 @@ impl<'a, 'ast> Generator<'a, 'ast> {
         grown
     }
 
-    /// Opens a stretch of the static initializer only the program that made
-    /// the shared array runs; `end_owner_guard` closes it.
-    fn begin_owner_guard(&mut self) -> LabelId {
-        let owner = self.shared_owner.expect("the shared statics prologue ran");
-        let skip = self.fresh_label("statics_not_owner");
-        self.program.code.push(Op::Push(owner));
-        self.program.code.push(Op::JumpIfFalse(Target::Label(skip)));
-        skip
-    }
-
-    fn end_owner_guard(&mut self, skip: LabelId) {
-        self.program.code.push(Op::Label(skip));
-    }
-
-    /// The start of the static initializer of a program with shared statics:
-    /// finds the array — in the holder the editor named, or the one found by
-    /// name in the scene — or makes and publishes it; see the module note.
-    /// Leaves `__statics` set and `__statics_owner` saying which happened,
-    /// and queues every shared field's initializer for the loop that
-    /// follows (each one guarded by the owner flag as it is emitted).
-    fn emit_shared_statics_prologue(&mut self) {
+    /// Resolve or create the holder and cache the array in this behaviour.
+    fn emit_bind_shared_statics(&mut self, ctx: &Ctx<'ast>) {
         let entry = self.entry.expect("an entry class");
-        let (file, span) = self.declaration_site(entry);
+        let (_, span) = self.declaration_site(entry);
         let (fields, id, array_size) = {
             let shared = self.shared_statics();
             (shared.fields.clone(), shared.id.clone(), shared.size)
         };
-        let ctx = Ctx {
-            key: FunctionKey {
-                symbol: entry,
-                role: Role::Method,
-                bindings: Vec::new(),
-            },
-            file,
-            locals: vec![HashMap::default()],
-            boxed: Vec::new(),
-            this_slot: None,
-            this_type: None,
-            value_locals: Vec::new(),
-            loop_stack: Vec::new(),
-            result: None,
-            return_slot: DataId(0), // unused
-            caught: Vec::new(),
-            async_state: None,
-            iterator_state: None,
-        };
-
         let holder = self.program.add_data(DataSymbol {
             name: STATICS_REFERENCE_VARIABLE.into(),
             udon_type: "VRCUdonUdonBehaviour".into(),
@@ -2814,18 +2897,6 @@ impl<'a, 'ast> Generator<'a, 'ast> {
             sync: None,
         });
         let array = self.shared_statics_slot();
-        let owner = self.program.add_data(DataSymbol {
-            name: "__statics_owner".into(),
-            udon_type: "SystemBoolean".into(),
-            init: HeapInit::Boolean(false),
-            export: false,
-            sync: None,
-        });
-        self.shared_owner = Some(owner);
-        let false_constant = self.constant("SystemBoolean", "false", HeapInit::Boolean(false));
-        let true_constant = self.constant("SystemBoolean", "true", HeapInit::Boolean(true));
-        self.copy(false_constant, owner);
-
         let have_holder = self.fresh_label("statics_holder");
         let found_object = self.fresh_label("statics_object");
         let check = self.fresh_label("statics_check");
@@ -2837,32 +2908,32 @@ impl<'a, 'ast> Generator<'a, 'ast> {
         // left behind by an old scene can resolve to the consumer itself
         // when Udon loads a public UdonBehaviour variable.
         let lookup = self.fresh_label("statics_lookup");
-        let null = self.is_null(&ctx, prefab, span.clone());
+        let null = self.is_null(ctx, prefab, span.clone());
         self.program.code.push(Op::Push(null));
         self.program
             .code
             .push(Op::JumpIfFalse(Target::Label(lookup)));
-        let null = self.is_null(&ctx, holder, span.clone());
+        let null = self.is_null(ctx, holder, span.clone());
         self.program.code.push(Op::Push(null));
         self.program
             .code
             .push(Op::JumpIfFalse(Target::Label(have_holder)));
         self.program.code.push(Op::Label(lookup));
-        let name = self.string_constant(STATICS_HOLDER_OBJECT);
+        let path = self.string_constant(&format!("/{STATICS_HOLDER_PATH}"));
         let object = self.temp("UnityEngineGameObject");
         self.call_extern(
-            &ctx,
+            ctx,
             "UnityEngineGameObject.__Find__SystemString__UnityEngineGameObject",
-            &[name, object],
+            &[path, object],
             span.clone(),
         );
-        let null = self.is_null(&ctx, object, span.clone());
+        let null = self.is_null(ctx, object, span.clone());
         self.program.code.push(Op::Push(null));
         self.program
             .code
             .push(Op::JumpIfFalse(Target::Label(found_object)));
         let make_holder = self.fresh_label("statics_instantiate");
-        let null = self.is_null(&ctx, prefab, span.clone());
+        let null = self.is_null(ctx, prefab, span.clone());
         self.program.code.push(Op::Push(null));
         self.program
             .code
@@ -2870,13 +2941,14 @@ impl<'a, 'ast> Generator<'a, 'ast> {
         self.program.code.push(Op::Jump(Target::Label(allocate)));
         self.program.code.push(Op::Label(make_holder));
         self.call_extern(
-            &ctx,
+            ctx,
             "VRCInstantiate.__Instantiate__UnityEngineGameObject__UnityEngineGameObject",
             &[prefab, object],
             span.clone(),
         );
+        let name = self.string_constant(STATICS_HOLDER_PATH);
         self.call_extern(
-            &ctx,
+            ctx,
             "UnityEngineGameObject.__set_name__SystemString__SystemVoid",
             &[object, name],
             span.clone(),
@@ -2889,13 +2961,13 @@ impl<'a, 'ast> Generator<'a, 'ast> {
         );
         let component = self.temp("UnityEngineComponent");
         self.call_extern(
-            &ctx,
+            ctx,
             "UnityEngineGameObject.__GetComponent__SystemType__UnityEngineComponent",
             &[object, behaviour_type, component],
             span.clone(),
         );
         self.copy(component, holder);
-        let null = self.is_null(&ctx, holder, span.clone());
+        let null = self.is_null(ctx, holder, span.clone());
         self.program.code.push(Op::Push(null));
         self.program
             .code
@@ -2910,13 +2982,13 @@ impl<'a, 'ast> Generator<'a, 'ast> {
             rank: 1,
         };
         let found = self.get_program_variable(
-            &ctx,
+            ctx,
             holder,
             STATICS_HOLDER_VARIABLE,
             &object_array,
             span.clone(),
         );
-        let null = self.is_null(&ctx, found, span.clone());
+        let null = self.is_null(ctx, found, span.clone());
         self.program.code.push(Op::Push(null));
         self.program
             .code
@@ -2925,11 +2997,11 @@ impl<'a, 'ast> Generator<'a, 'ast> {
         self.program.code.push(Op::Label(check));
         let zero = self.int_constant(0);
         let string = self.corlib_type("String");
-        let first = self.get_element(&ctx, found, zero, &string, span.clone());
+        let first = self.get_element(ctx, found, zero, &string, span.clone());
         let layout_id = self.string_constant(&id);
         let same = self.temp("SystemBoolean");
         self.call_extern(
-            &ctx,
+            ctx,
             "SystemString.__op_Equality__SystemString_SystemString__SystemBoolean",
             &[first, layout_id, same],
             span.clone(),
@@ -2949,12 +3021,12 @@ impl<'a, 'ast> Generator<'a, 'ast> {
         // flag per class with a static constructor
         let size = self.int_constant(array_size as i32);
         self.call_extern(
-            &ctx,
+            ctx,
             "SystemObjectArray.__ctor__SystemInt32__SystemObjectArray",
             &[size, array],
             span.clone(),
         );
-        self.set_element(&ctx, array, zero, layout_id, span.clone());
+        self.set_element(ctx, array, zero, layout_id, span.clone());
         // the registry starts as two empty object[] — Array.IndexOf needs a
         // real array to search, and the append path grows them from here
         let empty = self.int_constant(0);
@@ -2962,64 +3034,40 @@ impl<'a, 'ast> Generator<'a, 'ast> {
         let values_index = self.int_constant(fields.len() as i32 + 2);
         let keys = self.temp("SystemObjectArray");
         self.call_extern(
-            &ctx,
+            ctx,
             "SystemObjectArray.__ctor__SystemInt32__SystemObjectArray",
             &[empty, keys],
             span.clone(),
         );
-        self.set_element(&ctx, array, keys_index, keys, span.clone());
+        self.set_element(ctx, array, keys_index, keys, span.clone());
         let values = self.temp("SystemObjectArray");
         self.call_extern(
-            &ctx,
+            ctx,
             "SystemObjectArray.__ctor__SystemInt32__SystemObjectArray",
             &[empty, values],
             span.clone(),
         );
-        self.set_element(&ctx, array, values_index, values, span.clone());
-        self.copy(true_constant, owner);
+        self.set_element(ctx, array, values_index, values, span.clone());
         // a value type's default, where nothing is written: an `int` read
         // as null would halt the first arithmetic on it
         for (position, field) in fields.iter().enumerate() {
-            let symbol = self.declarations.table.symbol(*field);
-            let initialized = symbol.declarations.first().is_some_and(|site| {
-                matches!(&site.syntax, SyntaxRef::Field { declarator, .. }
-                    if declarator.initializer.is_some())
-            });
-            if initialized {
-                continue;
-            }
             let ty = match self.signatures.members.get(field) {
                 Some(MemberSignature::Field(ty)) => ty.clone(),
                 _ => continue,
             };
             let value = self.default_value(&ty);
             let index = self.int_constant(position as i32 + 1);
-            self.set_element(&ctx, array, index, value, span.clone());
+            self.set_element(ctx, array, index, value, span.clone());
         }
-        let null = self.is_null(&ctx, holder, span.clone());
+        let null = self.is_null(ctx, holder, span.clone());
         self.program.code.push(Op::Push(null));
         self.program
             .code
             .push(Op::JumpIfFalse(Target::Label(publish)));
         self.program.code.push(Op::Jump(Target::Label(done)));
         self.program.code.push(Op::Label(publish));
-        self.set_program_variable(&ctx, holder, STATICS_HOLDER_VARIABLE, array, span);
+        self.set_program_variable(ctx, holder, STATICS_HOLDER_VARIABLE, array, span);
         self.program.code.push(Op::Label(done));
-
-        // every shared field's initializer, in layout order, for the loop
-        // in `emit_static_initializer` — whichever program turns out to be
-        // the owner has to have them all
-        for field in fields {
-            let symbol = self.declarations.table.symbol(field);
-            let Some(site) = symbol.declarations.first() else {
-                continue;
-            };
-            if matches!(&site.syntax, SyntaxRef::Field { declarator, .. }
-                if declarator.initializer.is_some())
-            {
-                self.static_init.push((field, site.file));
-            }
-        }
     }
 
     /// Which functions each function can (transitively) call.
@@ -4209,6 +4257,7 @@ impl<'a, 'ast> Generator<'a, 'ast> {
     fn for_each_place_slot(place: &mut Place, mut f: impl FnMut(&mut DataId)) {
         match place {
             Place::Slot(..)
+            | Place::SharedStatic { .. }
             | Place::SelfReference { .. }
             | Place::ReadOnly { .. }
             | Place::Error => {}
@@ -5775,8 +5824,10 @@ struct SharedStatics {
     /// Each field's element index.
     index_of: HashMap<SymbolId, usize>,
     /// After the fields and the two registry slots: one element per class
-    /// with a static constructor, null until some behaviour ran it.
+    /// with initialization code, null until some behaviour ran it.
     constructor_flags: HashMap<SymbolId, usize>,
+    /// Types whose fields or static constructor run on first use, including generics.
+    initialized_types: HashSet<SymbolId>,
     /// The array's length: fields, layout id, registry, flags.
     size: usize,
     /// The layout's id, held in element 0: a hash over the fields' names and
@@ -5788,7 +5839,6 @@ struct SharedStatics {
 /// The class path the holder program is emitted under, and the name of the
 /// live object instantiated from the holder prefab.
 pub const STATICS_HOLDER_PATH: &str = "MenSharp.Statics";
-const STATICS_HOLDER_OBJECT: &str = STATICS_HOLDER_PATH;
 /// The holder's one variable: the shared array, made by the first program
 /// to ask for it.
 pub const STATICS_HOLDER_VARIABLE: &str = "__statics";

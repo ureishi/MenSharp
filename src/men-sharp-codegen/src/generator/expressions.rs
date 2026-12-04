@@ -2939,6 +2939,13 @@ impl<'a, 'ast> Generator<'a, 'ast> {
                 None => self.owned_value(ctx, value_expression)?,
             };
             self.settle_place(&mut place, guards);
+            let value = if matches!(place, Place::SharedStatic { .. }) {
+                let rhs = self.guard(ctx, value);
+                place = self.bind_static_place(ctx, place, assignment.span.clone());
+                self.settle(rhs)
+            } else {
+                value
+            };
             self.write_place(ctx, place, value, assignment.span.clone());
             return Some(value);
         }
@@ -3295,17 +3302,12 @@ impl<'a, 'ast> Generator<'a, 'ast> {
                         // a static of the closed type is a use of it: its
                         // static constructor runs (for that closed type)
                         self.note_type_reached(&declaring);
-                        if self.static_storage(symbol) == StaticStorage::Shared
-                            && let Some(key) = self.generic_static_key(&declaring, symbol)
-                        {
-                            return self.generic_static_place(
-                                ctx,
-                                symbol,
-                                &declaring,
-                                &key,
-                                member_type,
-                                span,
-                            );
+                        if self.static_storage(symbol) == StaticStorage::Shared {
+                            return Place::SharedStatic {
+                                field: symbol,
+                                declaring: Some(declaring),
+                                ty: member_type,
+                            };
                         }
                         self.static_place(ctx, symbol, false, member_type, span)
                     }
@@ -3573,6 +3575,10 @@ impl<'a, 'ast> Generator<'a, 'ast> {
         span: Range<usize>,
     ) -> Option<(DataId, Type)> {
         match place {
+            Place::SharedStatic { .. } => {
+                let bound = self.bind_static_place(ctx, place, span.clone());
+                self.read_place(ctx, bound, span)
+            }
             Place::Slot(slot, ty)
             | Place::SelfReference { slot, ty, .. }
             | Place::ReadOnly { slot, ty, .. } => Some((slot, ty)),
@@ -3664,6 +3670,12 @@ impl<'a, 'ast> Generator<'a, 'ast> {
         span: Range<usize>,
     ) {
         match place {
+            Place::SharedStatic { .. } => {
+                let rhs = self.guard(ctx, value);
+                let bound = self.bind_static_place(ctx, place, span.clone());
+                let value = self.settle(rhs);
+                self.write_place(ctx, bound, value, span);
+            }
             Place::Slot(slot, _) => {
                 // a variable written outright: what was read from it before
                 // is no longer in it (see `guard`)
@@ -5720,6 +5732,7 @@ impl<'a, 'ast> Generator<'a, 'ast> {
             }
             ArgumentValue::Missing => Place::Error,
         };
+        let place = self.bind_static_place(ctx, place, span.clone());
         match place {
             Place::SelfReference { .. } => {
                 self.error(
@@ -6810,6 +6823,7 @@ fn nameof_text<'a>(expression: &'a Expression<'a, 'a>) -> Option<&'a str> {
 pub(super) fn place_type(place: &Place) -> Option<Type> {
     match place {
         Place::Slot(_, ty)
+        | Place::SharedStatic { ty, .. }
         | Place::SelfReference { ty, .. }
         | Place::ReadOnly { ty, .. }
         | Place::Field { ty, .. }

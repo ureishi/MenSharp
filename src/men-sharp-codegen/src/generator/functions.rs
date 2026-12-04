@@ -172,7 +172,10 @@ impl<'a, 'ast> Generator<'a, 'ast> {
                     .get(key)
                     .is_some_and(|info| info.has_this);
             }
-            Role::DelegateInvoker(_) | Role::DelegateRemote => return false,
+            Role::DelegateInvoker(_)
+            | Role::DelegateRemote
+            | Role::InitSharedType
+            | Role::BindStatics => return false,
             _ => {}
         }
         // the behaviour entry class has exactly one instance — the program
@@ -197,6 +200,8 @@ impl<'a, 'ast> Generator<'a, 'ast> {
         let mut name = format!("fn_{}", self.symbol_path(key.symbol));
         match key.role {
             Role::Method => {}
+            Role::InitSharedType => name.push_str("_init_statics"),
+            Role::BindStatics => name.push_str("_bind_statics"),
             Role::Getter => name.push_str("_get"),
             Role::Setter => name.push_str("_set"),
             Role::Constructor => name.push_str("_ctor"),
@@ -395,6 +400,32 @@ impl<'a, 'ast> Generator<'a, 'ast> {
         self.program.code.push(Op::Label(label));
         self.emit_function_start_mark(&ctx);
 
+        // A type with an explicit static constructor must also be initialized
+        // before executing its methods or constructing an instance.
+        if self.entry_class.is_some() && !self.is_corlib_file(file) {
+            let owner = match key.role {
+                Role::DefaultConstructor => Some(key.symbol),
+                Role::Method | Role::Getter | Role::Setter => symbol.parent,
+                Role::Constructor if !symbol.is_static => symbol.parent,
+                _ => None,
+            };
+            if let Some(owner) = owner
+                && self.static_constructor_of.contains_key(&owner)
+            {
+                let bindings = self
+                    .type_parameter_chain(owner)
+                    .into_iter()
+                    .filter_map(|parameter| {
+                        key.bindings
+                            .iter()
+                            .find(|(id, _)| *id == parameter)
+                            .cloned()
+                    })
+                    .collect();
+                self.ensure_shared_access(&mut ctx, owner, bindings, 0..0);
+            }
+        }
+
         // `[UdonExtern("...")]`: the body *is* the extern. Some of what Udon
         // offers has no .NET type to call — `VRCInstantiate` is a wrapper
         // module, not a class — so corlib names the signature directly instead
@@ -410,6 +441,8 @@ impl<'a, 'ast> Generator<'a, 'ast> {
         // bind parameter names
         let value_parameters = &parameters[usize::from(has_this)..];
         match (key.role, &syntax) {
+            (Role::BindStatics, _) => self.emit_bind_shared_statics(&ctx),
+            (Role::InitSharedType, _) => self.emit_shared_type_init(&mut ctx),
             (Role::Lambda(_), _) => self.emit_lambda_body(&mut ctx, key),
             (Role::LocalFunction(_), _) => self.emit_local_function_body(&mut ctx, key),
             (Role::DelegateInvoker(_), _) => self.emit_invoker_body(&mut ctx),

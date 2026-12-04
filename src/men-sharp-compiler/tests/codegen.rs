@@ -13921,6 +13921,81 @@ fn world_int(world: &men_sharp_asm::World, instance: &str, name: &str) -> i32 {
 }
 
 #[test]
+fn shared_statics_bind_only_on_an_executed_read_or_write() {
+    let source = r#"
+        using MenSharp;
+        public static class Counter {
+            public static int Value = 3;
+            static Counter() { Value += 4; }
+        }
+        public class Probe : MenSharpBehaviour {
+            public int seen;
+            public void Start() { seen = 1; }
+            public void Conditional() { if (seen == 9) seen = Counter.Value; }
+            int Fail() { throw new System.Exception("no store"); }
+            public void CancelWrite() { try { Counter.Value = Fail(); } catch (System.Exception) { } }
+            public void Read() { seen = Counter.Value; }
+            public void Write() { Counter.Value = 42; }
+        }
+    "#;
+    for (first, expected) in [("Read", 7), ("Write", 42)] {
+        let mut world = statics_world(source, &[("a", "Probe"), ("b", "Probe")]).unwrap();
+        let holder = world.index_of("MenSharp.Statics").unwrap();
+        let a = world.index_of("a").unwrap();
+        let b = world.index_of("b").unwrap();
+        world.raise(a, "_start").unwrap();
+        world.raise(a, "Conditional").unwrap();
+        world.raise(a, "CancelWrite").unwrap();
+        world.raise(b, "_start").unwrap();
+        assert_eq!(world_int(&world, "a", "seen"), 1);
+        assert!(matches!(
+            world.program(holder).value_of("__statics"),
+            Some(Value::Null)
+        ));
+        world.raise(a, first).unwrap();
+        world.raise(b, "Read").unwrap();
+        assert_eq!(world_int(&world, "b", "seen"), expected);
+        world.raise(a, "Write").unwrap();
+        world.raise(b, "Read").unwrap();
+        assert_eq!(world_int(&world, "b", "seen"), 42);
+    }
+}
+
+#[test]
+fn computed_readonly_fields_initialize_once_per_closed_type_on_use() {
+    let source = r#"
+        using MenSharp;
+        public static class Counter {
+            public static int Calls;
+            public static int Next() { return ++Calls; }
+        }
+        public static class Cache<T> {
+            public static readonly int First = Counter.Next();
+            public static readonly int Second = First + 10;
+        }
+        public class Probe : MenSharpBehaviour {
+            public int seen;
+            public void Calls() { seen = Counter.Calls; }
+            public void ReadInt() { seen = Cache<int>.Second; }
+            public void ReadString() { seen = Cache<string>.Second; }
+        }
+    "#;
+    let mut world = statics_world(source, &[("a", "Probe"), ("b", "Probe")]).unwrap();
+    let a = world.index_of("a").unwrap();
+    let b = world.index_of("b").unwrap();
+    for (instance, name, event, expected) in [
+        (a, "a", "Calls", 0),
+        (a, "a", "ReadInt", 11),
+        (b, "b", "ReadInt", 11),
+        (b, "b", "ReadString", 12),
+        (a, "a", "Calls", 2),
+    ] {
+        world.raise(instance, event).unwrap();
+        assert_eq!(world_int(&world, name, "seen"), expected);
+    }
+}
+
+#[test]
 fn a_static_field_is_one_for_every_behaviour_instance() {
     let source = r#"
         using MenSharp;
